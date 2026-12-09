@@ -73,9 +73,13 @@ def build_custom(model: GPT, lr: float, train_cfg: TrainConfig, variant: str):
     return build_optimizer(model, lr, train_cfg, variant=variant)
 
 
-def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_variant: str = None):
+def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_variant: str = None,
+              seed: int = None):
     train_cfg = copy.deepcopy(train_cfg)
     train_cfg.learning_rate = lr  # drives the cosine schedule train() builds internally
+    if seed is not None:
+        train_cfg.seed = seed
+    seed_suffix = f"_seed{train_cfg.seed}" if seed is not None else ""
 
     torch.manual_seed(train_cfg.seed)
     model = GPT(copy.deepcopy(MODEL_CONFIG))
@@ -86,17 +90,17 @@ def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_var
     set_lr_fn = None
     if optimizer_name == "adamw":
         optimizer = build_adamw(model, lr, train_cfg)
-        run_name = f"adamw_lr{lr:.0e}"
+        run_name = f"adamw_lr{lr:.0e}{seed_suffix}"
     elif optimizer_name == "muon":
         optimizer = build_muon(model, lr, train_cfg)
         from post_adam.optimizers.muon import muon_set_lr
         set_lr_fn = muon_set_lr
-        run_name = f"muon_lr{lr:.0e}"
+        run_name = f"muon_lr{lr:.0e}{seed_suffix}"
     elif optimizer_name == "custom":
         optimizer = build_custom(model, lr, train_cfg, custom_variant)
         from post_adam.optimizers.custom import row_adaptive_muon_set_lr
         set_lr_fn = row_adaptive_muon_set_lr
-        run_name = f"custom_{custom_variant}_lr{lr:.0e}"
+        run_name = f"custom_{custom_variant}_lr{lr:.0e}{seed_suffix}"
     else:
         raise ValueError(f"unknown optimizer {optimizer_name}")
 
@@ -121,6 +125,9 @@ def main():
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--eval-iters", type=int, default=None)
     parser.add_argument("--eval-interval", type=int, default=None)
+    parser.add_argument("--n-seeds", type=int, default=1,
+                         help="Run each LR point across this many seeds and report mean+/-std, "
+                              "for a defensible comparison instead of a single noisy run.")
     args = parser.parse_args()
 
     train_cfg = TrainConfig()
@@ -144,15 +151,44 @@ def main():
 
     sweep_results = []
     for lr in lr_grid:
-        logger.info(f"\n{'=' * 60}\nSweep point: optimizer={args.optimizer} lr={lr:.0e}\n{'=' * 60}")
-        result = run_point(args.optimizer, lr, train_cfg, custom_variant=args.custom_variant)
+        seed_metrics = {"best_val_loss": [], "final_val_loss": [], "total_wall_clock_s": [], "peak_vram_mb": []}
+        any_nan = False
+        for seed_idx in range(args.n_seeds):
+            seed = train_cfg.seed + seed_idx
+            logger.info(f"\n{'=' * 60}\nSweep point: optimizer={args.optimizer} lr={lr:.0e} "
+                        f"seed={seed} ({seed_idx + 1}/{args.n_seeds})\n{'=' * 60}")
+            result = run_point(args.optimizer, lr, train_cfg, custom_variant=args.custom_variant,
+                                seed=seed if args.n_seeds > 1 else None)
+            any_nan = any_nan or result["nan_detected"]
+            for key in seed_metrics:
+                seed_metrics[key].append(result[key])
+
+        def mean_std(values):
+            if not values:
+                return float("nan"), float("nan")
+            m = sum(values) / len(values)
+            if len(values) < 2:
+                return m, 0.0
+            var = sum((v - m) ** 2 for v in values) / (len(values) - 1)
+            return m, var ** 0.5
+
+        best_mean, best_std = mean_std(seed_metrics["best_val_loss"])
+        final_mean, final_std = mean_std(seed_metrics["final_val_loss"])
+        wall_mean, wall_std = mean_std(seed_metrics["total_wall_clock_s"])
+        vram_mean, vram_std = mean_std(seed_metrics["peak_vram_mb"])
+
         sweep_results.append({
             "lr": lr,
-            "best_val_loss": result["best_val_loss"],
-            "final_val_loss": result["final_val_loss"],
-            "total_wall_clock_s": result["total_wall_clock_s"],
-            "peak_vram_mb": result["peak_vram_mb"],
-            "nan_detected": result["nan_detected"],
+            "n_seeds": args.n_seeds,
+            "best_val_loss": best_mean,
+            "best_val_loss_std": best_std,
+            "final_val_loss": final_mean,
+            "final_val_loss_std": final_std,
+            "total_wall_clock_s": wall_mean,
+            "total_wall_clock_s_std": wall_std,
+            "peak_vram_mb": vram_mean,
+            "peak_vram_mb_std": vram_std,
+            "nan_detected": any_nan,
         })
 
     best = min((r for r in sweep_results if not r["nan_detected"]),
@@ -181,7 +217,8 @@ def main():
     logger.info(f"\n{'=' * 60}\nSweep complete: {args.optimizer}")
     for r in sweep_results:
         flag = " [NaN]" if r["nan_detected"] else ""
-        logger.info(f"  lr={r['lr']:.0e}  best_val_loss={r['best_val_loss']:.4f}  "
+        std_suffix = f" (+/-{r['best_val_loss_std']:.4f}, n={r['n_seeds']})" if r["n_seeds"] > 1 else ""
+        logger.info(f"  lr={r['lr']:.0e}  best_val_loss={r['best_val_loss']:.4f}{std_suffix}  "
                     f"wall_clock={r['total_wall_clock_s']:.1f}s  peak_vram={r['peak_vram_mb']:.0f}MB{flag}")
     if best:
         logger.info(f"Best LR: {best['lr']:.0e} (val_loss={best['best_val_loss']:.4f})")
