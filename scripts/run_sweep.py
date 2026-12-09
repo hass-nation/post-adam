@@ -123,7 +123,14 @@ def main():
     if args.eval_interval is not None:
         train_cfg.eval_interval = args.eval_interval
 
-    lr_grid = {"adamw": ADAMW_LR_SWEEP, "muon": MUON_LR_SWEEP, "custom": ADAMW_LR_SWEEP}[args.optimizer]
+    # Ablation variants that orthogonalize (v1, ortho_only) live on Muon's LR
+    # scale, not AdamW's -- using the wrong grid would under-tune them and
+    # violate the project's fair-LR-sweep rule.
+    orthogonalizing_variants = {"v1", "ortho_only"}
+    if args.optimizer == "custom" and args.custom_variant in orthogonalizing_variants:
+        lr_grid = MUON_LR_SWEEP
+    else:
+        lr_grid = {"adamw": ADAMW_LR_SWEEP, "muon": MUON_LR_SWEEP, "custom": ADAMW_LR_SWEEP}[args.optimizer]
 
     sweep_results = []
     for lr in lr_grid:
