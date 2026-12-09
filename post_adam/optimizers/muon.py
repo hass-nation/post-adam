@@ -63,9 +63,15 @@ class Muon(Optimizer):
             adamw_lr=adamw_lr, adamw_betas=adamw_betas, adamw_eps=adamw_eps,
             weight_decay=weight_decay,
         )
+        # Exclude RMSNorm weights (ndim==1, scale params initialized at 1)
+        # from weight decay within the internal AdamW sub-group -- same
+        # reasoning as the AdamW baseline in scripts/run_sweep.py.
+        adamw_decay = [p for p in adamw_params if p.ndim > 1]
+        adamw_no_decay = [p for p in adamw_params if p.ndim == 1]
         params = [
             {"params": muon_params, "use_muon": True, "lr_scale": 1.0},
-            {"params": adamw_params, "use_muon": False, "lr_scale": adamw_lr / lr},
+            {"params": adamw_decay, "use_muon": False, "lr_scale": adamw_lr / lr},
+            {"params": adamw_no_decay, "use_muon": False, "lr_scale": adamw_lr / lr, "weight_decay": 0.0},
         ]
         super().__init__(params, defaults)
 

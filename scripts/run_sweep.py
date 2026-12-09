@@ -33,11 +33,18 @@ from post_adam.train import train, RESULTS_DIR
 
 
 def build_adamw(model: GPT, lr: float, train_cfg: TrainConfig) -> torch.optim.Optimizer:
+    # Exclude RMSNorm weights (ndim==1, scale params initialized at 1) from
+    # weight decay -- decaying them toward 0 actively fights the norm's job.
+    # Standard GPT-2/nanoGPT convention; matters for a fair AdamW baseline.
+    decay_params = [p for p in model.parameters() if p.ndim > 1]
+    no_decay_params = [p for p in model.parameters() if p.ndim == 1]
     fused_available = torch.cuda.is_available()
     return torch.optim.AdamW(
-        model.parameters(),
+        [
+            {"params": decay_params, "weight_decay": train_cfg.weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
         lr=lr,
-        weight_decay=train_cfg.weight_decay,
         betas=train_cfg.betas,
         fused=fused_available,
     )
