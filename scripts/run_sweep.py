@@ -30,6 +30,9 @@ import torch
 from configs.gpt_20m import MODEL_CONFIG, TrainConfig, ADAMW_LR_SWEEP, MUON_LR_SWEEP, MUON_ADAMW_LR
 from post_adam.model import GPT
 from post_adam.train import train, RESULTS_DIR
+from post_adam.logging_utils import get_logger
+
+logger = get_logger("post_adam.run_sweep")
 
 
 def build_adamw(model: GPT, lr: float, train_cfg: TrainConfig) -> torch.optim.Optimizer:
@@ -141,7 +144,7 @@ def main():
 
     sweep_results = []
     for lr in lr_grid:
-        print(f"\n{'=' * 60}\nSweep point: optimizer={args.optimizer} lr={lr:.0e}\n{'=' * 60}")
+        logger.info(f"\n{'=' * 60}\nSweep point: optimizer={args.optimizer} lr={lr:.0e}\n{'=' * 60}")
         result = run_point(args.optimizer, lr, train_cfg, custom_variant=args.custom_variant)
         sweep_results.append({
             "lr": lr,
@@ -175,14 +178,14 @@ def main():
         writer.writeheader()
         writer.writerows(sweep_results)
 
-    print(f"\n{'=' * 60}\nSweep complete: {args.optimizer}")
+    logger.info(f"\n{'=' * 60}\nSweep complete: {args.optimizer}")
     for r in sweep_results:
         flag = " [NaN]" if r["nan_detected"] else ""
-        print(f"  lr={r['lr']:.0e}  best_val_loss={r['best_val_loss']:.4f}  "
-              f"wall_clock={r['total_wall_clock_s']:.1f}s  peak_vram={r['peak_vram_mb']:.0f}MB{flag}")
+        logger.info(f"  lr={r['lr']:.0e}  best_val_loss={r['best_val_loss']:.4f}  "
+                    f"wall_clock={r['total_wall_clock_s']:.1f}s  peak_vram={r['peak_vram_mb']:.0f}MB{flag}")
     if best:
-        print(f"Best LR: {best['lr']:.0e} (val_loss={best['best_val_loss']:.4f})")
-    print(f"Summary written to results/{name}.json / .csv")
+        logger.info(f"Best LR: {best['lr']:.0e} (val_loss={best['best_val_loss']:.4f})")
+    logger.info(f"Summary written to results/{name}.json / .csv")
 
 
 if __name__ == "__main__":

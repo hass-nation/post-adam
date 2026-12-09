@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from post_adam.data import get_train_val_data
+from post_adam.logging_utils import get_logger
 
 
 RESULTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "results")
@@ -77,6 +78,7 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
     device = train_cfg.device if torch.cuda.is_available() else "cpu"
     amp_dtype = torch.bfloat16 if train_cfg.dtype == "bfloat16" else torch.float16
     set_lr_fn = set_lr_fn or set_lr
+    logger = get_logger("post_adam.train", run_name=run_name)
 
     torch.manual_seed(train_cfg.seed)
     if device == "cuda":
@@ -138,12 +140,12 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
             }
             history.append(record)
             if step % train_cfg.log_interval == 0 or step % train_cfg.eval_interval == 0:
-                print(f"[{run_name}] step {step:5d} | lr {lr:.2e} | val_loss {val_loss:.4f} "
-                      f"| wall_clock {wall_clock:.1f}s | peak_vram {peak_vram_mb:.0f}MB "
-                      f"| grad_norm {avg_grad_norm:.3e} | update_rms {avg_update_rms:.3e}")
+                logger.info(f"[{run_name}] step {step:5d} | lr {lr:.2e} | val_loss {val_loss:.4f} "
+                            f"| wall_clock {wall_clock:.1f}s | peak_vram {peak_vram_mb:.0f}MB "
+                            f"| grad_norm {avg_grad_norm:.3e} | update_rms {avg_update_rms:.3e}")
             if not math.isfinite(val_loss) or had_nonfinite:
                 nan_detected = True
-                print(f"[{run_name}] NaN/Inf detected at step {step}, stopping run.")
+                logger.warning(f"[{run_name}] NaN/Inf detected at step {step}, stopping run.")
                 break
 
         if step == train_cfg.max_steps:
