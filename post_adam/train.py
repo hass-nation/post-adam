@@ -93,6 +93,16 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
     if device == "cuda":
         torch.cuda.synchronize()
 
+    # GPU-resident accumulators for update-stability metrics (grad norm,
+    # update RMS norm) and a non-finite flag -- accumulated every step as
+    # pure tensor ops, synced to host (.item()) only at eval/log cadence,
+    # per the project's "no CPU-GPU sync in the inner loop" rule.
+    grad_norm_accum = torch.zeros((), device=device)
+    update_rms_accum = torch.zeros((), device=device)
+    nonfinite_accum = torch.zeros((), device=device, dtype=torch.int64)
+    accum_count = 0
+    n_tokens_per_step = train_cfg.batch_size * train_cfg.block_size * train_cfg.grad_accum_steps
+
     nan_detected = False
     for step in range(train_cfg.max_steps + 1):
         lr = cosine_lr(step, train_cfg.learning_rate, train_cfg.warmup_steps,
@@ -107,18 +117,31 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
             peak_vram_mb = (
                 torch.cuda.max_memory_allocated() / (1024 ** 2) if device == "cuda" else 0.0
             )
+            # Single sync point for all accumulated per-step stability metrics.
+            had_nonfinite = bool(nonfinite_accum.item())
+            avg_grad_norm = (grad_norm_accum / accum_count).item() if accum_count else float("nan")
+            avg_update_rms = (update_rms_accum / accum_count).item() if accum_count else float("nan")
+            grad_norm_accum.zero_()
+            update_rms_accum.zero_()
+            nonfinite_accum.zero_()
+            accum_count = 0
+
             record = {
                 "step": step,
+                "n_tokens": step * n_tokens_per_step,
                 "lr": lr,
                 "val_loss": val_loss,
                 "wall_clock_s": wall_clock,
                 "peak_vram_mb": peak_vram_mb,
+                "grad_norm": avg_grad_norm,
+                "update_rms": avg_update_rms,
             }
             history.append(record)
             if step % train_cfg.log_interval == 0 or step % train_cfg.eval_interval == 0:
                 print(f"[{run_name}] step {step:5d} | lr {lr:.2e} | val_loss {val_loss:.4f} "
-                      f"| wall_clock {wall_clock:.1f}s | peak_vram {peak_vram_mb:.0f}MB")
-            if not math.isfinite(val_loss):
+                      f"| wall_clock {wall_clock:.1f}s | peak_vram {peak_vram_mb:.0f}MB "
+                      f"| grad_norm {avg_grad_norm:.3e} | update_rms {avg_update_rms:.3e}")
+            if not math.isfinite(val_loss) or had_nonfinite:
                 nan_detected = True
                 print(f"[{run_name}] NaN/Inf detected at step {step}, stopping run.")
                 break
@@ -136,13 +159,22 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
             (loss / train_cfg.grad_accum_steps).backward()
 
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
+
+        params_before = [p.detach().clone() for p in model.parameters()]
         optimizer.step()
+        update_sq_sum = torch.zeros((), device=device)
+        update_numel = 0
+        for p, p_before in zip(model.parameters(), params_before):
+            update_sq_sum += (p.detach() - p_before).float().pow(2).sum()
+            update_numel += p.numel()
+        update_rms = (update_sq_sum / update_numel).sqrt()
+
         optimizer.zero_grad(set_to_none=True)
 
-        if not torch.isfinite(grad_norm):
-            nan_detected = True
-            print(f"[{run_name}] Non-finite grad norm at step {step}, stopping run.")
-            break
+        grad_norm_accum += grad_norm.detach()
+        update_rms_accum += update_rms.detach()
+        nonfinite_accum += (~torch.isfinite(grad_norm)).to(torch.int64)
+        accum_count += 1
 
     if device == "cuda":
         torch.cuda.synchronize()
