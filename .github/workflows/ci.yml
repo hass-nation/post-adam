@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (CPU-only torch; this runner has no GPU)
+        run: |
+          pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy requests tokenizers pytest
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: 2D optimizer sanity check (AdamW/Muon/H3, zero-NaN check)
+        run: python scripts/sanity_2d.py
+
+      - name: Tiny CPU smoke sweep -- AdamW
+        run: python scripts/run_sweep.py --optimizer adamw --max-steps 2 --batch-size 2 --eval-iters 1 --eval-interval 2
+
+      - name: Tiny CPU smoke sweep -- Muon
+        run: python scripts/run_sweep.py --optimizer muon --max-steps 2 --batch-size 2 --eval-iters 1 --eval-interval 2
+
+      - name: Tiny CPU smoke sweep -- custom (H3)
+        run: python scripts/run_sweep.py --optimizer custom --max-steps 2 --batch-size 2 --eval-iters 1 --eval-interval 2
+
+      - name: Comparison table generation
+        run: python scripts/compare_sweeps.py
