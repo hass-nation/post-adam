@@ -49,7 +49,7 @@ def _row_adaptive_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Ten
                                  momentum: float, nesterov: bool, ns_steps: int,
                                  beta2: float, row_eps: float, lr: float, wd: float,
                                  use_orthogonalization: bool, use_row_adaptive: bool,
-                                 static_scale: float) -> None:
+                                 static_scale: float, row_var_from_momentum: bool = False) -> None:
     """Pure-tensor single-param update (no Python-level state dict access,
     no `.item()` / host syncs) so this can be torch.compile'd per shape.
 
@@ -60,6 +60,12 @@ def _row_adaptive_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Ten
       (True,  False) -> Muon-equivalent: orthogonalized direction, static
                          shape-based scalar (static_scale)
       (True,  True)  -> full H3: orthogonalized direction, row-adaptive scale
+
+    row_var_from_momentum: if True, the per-row variance estimate uses
+    the momentum-smoothed update instead of the raw current-step
+    gradient -- an additional ablation axis testing whether a noisier
+    (raw grad) or smoother (momentum) signal makes a better row-scale
+    estimator.
     """
     buf.mul_(momentum).add_(g, alpha=1 - momentum)
     momentum_update = g.add(buf, alpha=momentum) if nesterov else buf
@@ -73,7 +79,8 @@ def _row_adaptive_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Ten
         p.mul_(1 - lr * wd)
 
     if use_row_adaptive:
-        row_sq = g.float().pow(2).mean(dim=1)
+        row_var_source = momentum_update if row_var_from_momentum else g
+        row_sq = row_var_source.float().pow(2).mean(dim=1)
         row_var.mul_(beta2).add_(row_sq, alpha=1 - beta2)
         denom = (row_var / bias_c2).sqrt().add_(row_eps)
         p.addcdiv_(direction, denom.unsqueeze(1).expand_as(direction), value=-lr)
@@ -86,7 +93,8 @@ class RowAdaptiveMuon(Optimizer):
                  nesterov=True, ns_steps=5, row_beta2=0.95, row_eps=1e-6,
                  adamw_lr=3e-4, adamw_betas=(0.9, 0.95), adamw_eps=1e-8,
                  weight_decay=0.1, compile_update: bool = False,
-                 use_orthogonalization: bool = True, use_row_adaptive: bool = True):
+                 use_orthogonalization: bool = True, use_row_adaptive: bool = True,
+                 row_var_from_momentum: bool = False):
         muon_params = list(muon_params)
         adamw_params = list(adamw_params)
         for p in muon_params:
@@ -98,6 +106,7 @@ class RowAdaptiveMuon(Optimizer):
             adamw_lr=adamw_lr, adamw_betas=adamw_betas, adamw_eps=adamw_eps,
             weight_decay=weight_decay,
             use_orthogonalization=use_orthogonalization, use_row_adaptive=use_row_adaptive,
+            row_var_from_momentum=row_var_from_momentum,
         )
         # Exclude RMSNorm weights (ndim==1, scale params initialized at 1)
         # from weight decay within the internal AdamW sub-group -- same
@@ -139,6 +148,7 @@ class RowAdaptiveMuon(Optimizer):
         nesterov = group["nesterov"]
         use_ortho = group["use_orthogonalization"]
         use_row_adaptive = group["use_row_adaptive"]
+        row_var_from_momentum = group["row_var_from_momentum"]
 
         for p in group["params"]:
             if p.grad is None:
@@ -162,7 +172,7 @@ class RowAdaptiveMuon(Optimizer):
             self._matrix_update_fn(
                 p, g, state["momentum_buffer"], state["row_var"], bias_c2,
                 momentum, nesterov, ns_steps, beta2, row_eps, lr, wd,
-                use_ortho, use_row_adaptive, static_scale,
+                use_ortho, use_row_adaptive, static_scale, row_var_from_momentum,
             )
 
     def _step_adamw(self, group) -> None:
@@ -205,12 +215,17 @@ def row_adaptive_muon_set_lr(optimizer: RowAdaptiveMuon, lr: float) -> None:
             group["adamw_lr"] = lr * group["lr_scale"]
 
 
-# Step 10 ablation variants: 2x2 over H3's two components.
+# Step 10 ablation variants: 2x2 over H3's two components, plus an extra
+# axis testing whether the row-variance estimator should use the raw
+# current-step gradient (noisier, faster-reacting) or the momentum-
+# smoothed update (smoother, slower-reacting).
 ABLATION_VARIANTS = {
     "v1": dict(use_orthogonalization=True, use_row_adaptive=True),    # full H3
     "raw_momentum": dict(use_orthogonalization=False, use_row_adaptive=False),
     "row_norm_only": dict(use_orthogonalization=False, use_row_adaptive=True),
     "ortho_only": dict(use_orthogonalization=True, use_row_adaptive=False),  # ~= Muon
+    "v1_momentum_var": dict(use_orthogonalization=True, use_row_adaptive=True,
+                             row_var_from_momentum=True),  # full H3, smoother row-var estimator
 }
 
 
