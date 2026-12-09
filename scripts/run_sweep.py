@@ -73,6 +73,37 @@ def build_custom(model: GPT, lr: float, train_cfg: TrainConfig, variant: str):
     return build_optimizer(model, lr, train_cfg, variant=variant)
 
 
+def _maybe_compile(model: GPT, train_cfg: TrainConfig):
+    """Compile the model if requested, but verify it actually works first.
+
+    torch.compile() itself never fails -- it just wraps the module lazily,
+    so a missing/broken backend (e.g. Triton on Windows) only surfaces as a
+    TritonMissing/BackendCompilerFailed exception on the *first real forward
+    pass*, mid-sweep. Probe with a throwaway forward+backward on a dummy
+    batch here, so a broken compile backend falls back to eager once, with
+    a warning, instead of crashing an entire LR sweep partway through.
+    """
+    if not (train_cfg.compile_model and torch.cuda.is_available()):
+        return model
+
+    compiled = torch.compile(model)
+    try:
+        x = torch.randint(0, model.cfg.vocab_size, (2, 8), device="cuda")
+        y = torch.randint(0, model.cfg.vocab_size, (2, 8), device="cuda")
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            _, probe_loss = compiled(x, y)
+        probe_loss.backward()
+        model.zero_grad(set_to_none=True)
+        return compiled
+    except Exception as e:
+        logger.warning(
+            f"torch.compile probe failed ({type(e).__name__}: {e}); "
+            f"falling back to eager mode for this run."
+        )
+        model.zero_grad(set_to_none=True)
+        return model
+
+
 def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_variant: str = None,
               seed: int = None):
     train_cfg = copy.deepcopy(train_cfg)
@@ -83,9 +114,8 @@ def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_var
 
     torch.manual_seed(train_cfg.seed)
     model = GPT(copy.deepcopy(MODEL_CONFIG))
-
-    if train_cfg.compile_model and torch.cuda.is_available():
-        model = torch.compile(model)
+    model = model.to("cuda") if torch.cuda.is_available() else model
+    model = _maybe_compile(model, train_cfg)
 
     set_lr_fn = None
     if optimizer_name == "adamw":
