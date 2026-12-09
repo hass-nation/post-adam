@@ -150,7 +150,10 @@ def main():
     }
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    name = f"{args.optimizer}_sweep_summary"
+    if args.optimizer == "custom":
+        name = f"custom_{args.custom_variant}_sweep_summary"
+    else:
+        name = f"{args.optimizer}_sweep_summary"
     with open(os.path.join(RESULTS_DIR, f"{name}.json"), "w") as f:
         json.dump(summary, f, indent=2)
     with open(os.path.join(RESULTS_DIR, f"{name}.csv"), "w", newline="") as f:
