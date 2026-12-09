@@ -7,3 +7,4 @@ __pycache__/
 results/*.json
 results/*.csv
 !results/.gitkeep
+.cache/
