@@ -1,0 +1,167 @@
+"""
+Step 4/5/9: LR sweep runner.
+
+Runs a 4-point learning-rate sweep for a given optimizer against the
+~20M-param GPT testbed, writing one results/<optimizer>_lr<LR>.json (+csv)
+per sweep point, plus a results/<optimizer>_sweep_summary.json/.csv with
+the best-LR comparison row.
+
+Usage:
+    python scripts/run_sweep.py --optimizer adamw
+    python scripts/run_sweep.py --optimizer muon
+    python scripts/run_sweep.py --optimizer custom --custom-variant v1
+
+VRAM hygiene: each sweep point builds a fresh model/optimizer, trains,
+then explicitly deletes them and empties the CUDA cache before the next
+point, so a 12GB card never carries state across sweep points.
+"""
+import argparse
+import copy
+import csv
+import gc
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import torch
+
+from configs.gpt_20m import MODEL_CONFIG, TrainConfig, ADAMW_LR_SWEEP, MUON_LR_SWEEP, MUON_ADAMW_LR
+from post_adam.model import GPT
+from post_adam.train import train, RESULTS_DIR
+
+
+def build_adamw(model: GPT, lr: float, train_cfg: TrainConfig) -> torch.optim.Optimizer:
+    fused_available = torch.cuda.is_available()
+    return torch.optim.AdamW(
+        model.parameters(),
+        lr=lr,
+        weight_decay=train_cfg.weight_decay,
+        betas=train_cfg.betas,
+        fused=fused_available,
+    )
+
+
+def build_muon(model: GPT, lr: float, train_cfg: TrainConfig):
+    from post_adam.optimizers.muon import Muon
+
+    matrix_params, other_params = model.named_parameters_2d_1d()
+    return Muon(
+        muon_params=[p for _, p in matrix_params],
+        adamw_params=[p for _, p in other_params],
+        lr=lr,
+        adamw_lr=MUON_ADAMW_LR,
+        weight_decay=train_cfg.weight_decay,
+        adamw_betas=train_cfg.betas,
+    )
+
+
+def build_custom(model: GPT, lr: float, train_cfg: TrainConfig, variant: str):
+    from post_adam.optimizers.custom import build_optimizer
+
+    return build_optimizer(model, lr, train_cfg, variant=variant)
+
+
+def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_variant: str = None):
+    torch.manual_seed(train_cfg.seed)
+    model = GPT(copy.deepcopy(MODEL_CONFIG))
+
+    if train_cfg.compile_model and torch.cuda.is_available():
+        model = torch.compile(model)
+
+    set_lr_fn = None
+    if optimizer_name == "adamw":
+        optimizer = build_adamw(model, lr, train_cfg)
+        run_name = f"adamw_lr{lr:.0e}"
+    elif optimizer_name == "muon":
+        optimizer = build_muon(model, lr, train_cfg)
+        from post_adam.optimizers.muon import muon_set_lr
+        set_lr_fn = muon_set_lr
+        run_name = f"muon_lr{lr:.0e}"
+    elif optimizer_name == "custom":
+        optimizer = build_custom(model, lr, train_cfg, custom_variant)
+        run_name = f"custom_{custom_variant}_lr{lr:.0e}"
+    else:
+        raise ValueError(f"unknown optimizer {optimizer_name}")
+
+    result = train(model, optimizer, train_cfg, run_name=run_name,
+                    vocab_size=MODEL_CONFIG.vocab_size, set_lr_fn=set_lr_fn,
+                    extra_log={"optimizer": optimizer_name, "lr": lr})
+
+    del model, optimizer
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--optimizer", choices=["adamw", "muon", "custom"], required=True)
+    parser.add_argument("--custom-variant", default="v1")
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--eval-iters", type=int, default=None)
+    parser.add_argument("--eval-interval", type=int, default=None)
+    args = parser.parse_args()
+
+    train_cfg = TrainConfig()
+    if args.max_steps is not None:
+        train_cfg.max_steps = args.max_steps
+    if args.batch_size is not None:
+        train_cfg.batch_size = args.batch_size
+    if args.eval_iters is not None:
+        train_cfg.eval_iters = args.eval_iters
+    if args.eval_interval is not None:
+        train_cfg.eval_interval = args.eval_interval
+
+    lr_grid = {"adamw": ADAMW_LR_SWEEP, "muon": MUON_LR_SWEEP, "custom": ADAMW_LR_SWEEP}[args.optimizer]
+
+    sweep_results = []
+    for lr in lr_grid:
+        print(f"\n{'=' * 60}\nSweep point: optimizer={args.optimizer} lr={lr:.0e}\n{'=' * 60}")
+        result = run_point(args.optimizer, lr, train_cfg, custom_variant=args.custom_variant)
+        sweep_results.append({
+            "lr": lr,
+            "best_val_loss": result["best_val_loss"],
+            "final_val_loss": result["final_val_loss"],
+            "total_wall_clock_s": result["total_wall_clock_s"],
+            "peak_vram_mb": result["peak_vram_mb"],
+            "nan_detected": result["nan_detected"],
+        })
+
+    best = min((r for r in sweep_results if not r["nan_detected"]),
+               key=lambda r: r["best_val_loss"], default=None)
+
+    summary = {
+        "optimizer": args.optimizer,
+        "lr_grid": lr_grid,
+        "sweep_results": sweep_results,
+        "best_lr": best["lr"] if best else None,
+        "best_val_loss": best["best_val_loss"] if best else None,
+    }
+
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    name = f"{args.optimizer}_sweep_summary"
+    with open(os.path.join(RESULTS_DIR, f"{name}.json"), "w") as f:
+        json.dump(summary, f, indent=2)
+    with open(os.path.join(RESULTS_DIR, f"{name}.csv"), "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(sweep_results[0].keys()))
+        writer.writeheader()
+        writer.writerows(sweep_results)
+
+    print(f"\n{'=' * 60}\nSweep complete: {args.optimizer}")
+    for r in sweep_results:
+        flag = " [NaN]" if r["nan_detected"] else ""
+        print(f"  lr={r['lr']:.0e}  best_val_loss={r['best_val_loss']:.4f}  "
+              f"wall_clock={r['total_wall_clock_s']:.1f}s  peak_vram={r['peak_vram_mb']:.0f}MB{flag}")
+    if best:
+        print(f"Best LR: {best['lr']:.0e} (val_loss={best['best_val_loss']:.4f})")
+    print(f"Summary written to results/{name}.json / .csv")
+
+
+if __name__ == "__main__":
+    main()
