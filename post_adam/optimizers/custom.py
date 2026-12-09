@@ -41,7 +41,7 @@ expected BF16 noise, not a correctness bug.
 import torch
 from torch.optim import Optimizer
 
-from post_adam.optimizers.muon import zeropower_via_newton_schulz5
+from post_adam.optimizers.muon import zeropower_via_newton_schulz5, muon_static_scale
 
 
 def _row_adaptive_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Tensor,
@@ -145,7 +145,7 @@ class RowAdaptiveMuon(Optimizer):
                 continue
             g = p.grad
             d_out, d_in = p.shape
-            static_scale = max(1.0, d_out / d_in) ** 0.5
+            static_scale = muon_static_scale(d_out, d_in)
             state = self.state[p]
             if "momentum_buffer" not in state:
                 state["momentum_buffer"] = torch.zeros_like(g, dtype=torch.float32)

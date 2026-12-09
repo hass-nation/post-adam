@@ -3,6 +3,7 @@ Step 9: build the side-by-side comparison table (Best Val Loss,
 Time-to-Target-Loss, Step Count, Peak VRAM) across AdamW, Muon, and the
 custom optimizer, from each optimizer's results/<name>_sweep_summary.json.
 """
+import argparse
 import csv
 import json
 import os
@@ -21,21 +22,65 @@ def time_to_target(run_json: dict, target_loss: float):
     return None, None
 
 
+SUMMARY_FILENAMES = {
+    "adamw": "adamw_sweep_summary.json",
+    "muon": "muon_sweep_summary.json",
+}
+
+
 def main():
-    optimizers = ["adamw", "muon", "custom"]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--custom-variant", default="v1",
+                         help="Which custom-optimizer ablation variant's summary to compare "
+                              "(matches scripts/run_sweep.py --custom-variant).")
+    parser.add_argument("--target-loss", type=float, default=None,
+                         help="Fixed val_loss threshold for time-to-target. If omitted, "
+                              "defaults to the midpoint between the model's loss at init "
+                              "and the best loss any optimizer reached -- a standard "
+                              "'time to halfway-to-best' training-speed metric, not an "
+                              "arbitrary multiplier of the worst optimizer's result.")
+    args = parser.parse_args()
+
+    filenames = dict(SUMMARY_FILENAMES)
+    filenames["custom"] = f"custom_{args.custom_variant}_sweep_summary.json"
+
     summaries = {}
-    for name in optimizers:
-        path = os.path.join(RESULTS_DIR, f"{name}_sweep_summary.json")
+    for name, filename in filenames.items():
+        path = os.path.join(RESULTS_DIR, filename)
         if not os.path.exists(path):
             print(f"Missing {path}, skipping {name}")
             continue
         with open(path) as f:
             summaries[name] = json.load(f)
 
-    # Target loss for time-to-target: slightly above the worst optimizer's
-    # best achieved loss, so every optimizer has a chance of reaching it.
-    all_best = [s["best_val_loss"] for s in summaries.values() if s["best_val_loss"] is not None]
-    target_loss = max(all_best) * 1.02 if all_best else None
+    if args.target_loss is not None:
+        target_loss = args.target_loss
+    else:
+        # Midpoint between the model's loss at initialization and the best
+        # loss any optimizer reached: a standard, interpretable "time to
+        # halfway progress" metric, computed from data actually in the
+        # results rather than an arbitrary multiplier.
+        all_best = [s["best_val_loss"] for s in summaries.values() if s["best_val_loss"] is not None]
+        init_losses = []
+        for name, filename in filenames.items():
+            if name not in summaries:
+                continue
+            best_lr = summaries[name]["best_lr"]
+            run_name = {"adamw": f"adamw_lr{best_lr:.0e}",
+                        "muon": f"muon_lr{best_lr:.0e}",
+                        "custom": f"custom_{args.custom_variant}_lr{best_lr:.0e}"}[name]
+            run_path = os.path.join(RESULTS_DIR, f"{run_name}.json")
+            if os.path.exists(run_path):
+                with open(run_path) as f:
+                    history = json.load(f).get("history", [])
+                if history:
+                    init_losses.append(history[0]["val_loss"])
+        if all_best and init_losses:
+            target_loss = (max(init_losses) + min(all_best)) / 2
+        elif all_best:
+            target_loss = max(all_best) * 1.02  # fallback if init loss unavailable
+        else:
+            target_loss = None
 
     rows = []
     for name, summary in summaries.items():
@@ -45,7 +90,7 @@ def main():
         run_name = {
             "adamw": f"adamw_lr{best_lr:.0e}",
             "muon": f"muon_lr{best_lr:.0e}",
-            "custom": f"custom_v1_lr{best_lr:.0e}",
+            "custom": f"custom_{args.custom_variant}_lr{best_lr:.0e}",
         }[name]
         run_path = os.path.join(RESULTS_DIR, f"{run_name}.json")
         ttt_s, ttt_step = (None, None)

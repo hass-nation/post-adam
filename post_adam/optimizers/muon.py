@@ -40,6 +40,14 @@ def zeropower_via_newton_schulz5(G: torch.Tensor, steps: int = 5, eps: float = 1
     return X.to(G.dtype)
 
 
+def muon_static_scale(d_out: int, d_in: int) -> float:
+    """Muon's static shape-based update scale: sqrt(fan_out/fan_in),
+    clamped to >=1. Calibrates the orthogonalized update's RMS against
+    AdamW-style per-parameter update scale. Shared between Muon and H3's
+    ortho_only ablation variant, which reuses this exact baseline scale."""
+    return max(1.0, d_out / d_in) ** 0.5
+
+
 class Muon(Optimizer):
     """Muon for 2D matrix params + an internal AdamW for everything else.
 
@@ -106,9 +114,7 @@ class Muon(Optimizer):
             update = g.add(buf, alpha=momentum) if group["nesterov"] else buf
 
             ortho_update = zeropower_via_newton_schulz5(update, steps=group["ns_steps"])
-            # Scale so RMS of the update matches the fan-out, per Muon's
-            # calibration against AdamW-style per-parameter update scale.
-            scale = max(1.0, p.size(0) / p.size(1)) ** 0.5
+            scale = muon_static_scale(p.size(0), p.size(1))
             if wd != 0.0:
                 p.mul_(1 - lr * wd)
             p.add_(ortho_update, alpha=-lr * scale)
