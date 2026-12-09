@@ -2,9 +2,9 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+.cache/
 *.egg-info/
 .ipynb_checkpoints/
 results/*.json
 results/*.csv
 !results/.gitkeep
-.cache/
