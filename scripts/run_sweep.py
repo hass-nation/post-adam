@@ -84,6 +84,8 @@ def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_var
         run_name = f"muon_lr{lr:.0e}"
     elif optimizer_name == "custom":
         optimizer = build_custom(model, lr, train_cfg, custom_variant)
+        from post_adam.optimizers.custom import row_adaptive_muon_set_lr
+        set_lr_fn = row_adaptive_muon_set_lr
         run_name = f"custom_{custom_variant}_lr{lr:.0e}"
     else:
         raise ValueError(f"unknown optimizer {optimizer_name}")
