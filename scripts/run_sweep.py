@@ -64,6 +64,9 @@ def build_custom(model: GPT, lr: float, train_cfg: TrainConfig, variant: str):
 
 
 def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_variant: str = None):
+    train_cfg = copy.deepcopy(train_cfg)
+    train_cfg.learning_rate = lr  # drives the cosine schedule train() builds internally
+
     torch.manual_seed(train_cfg.seed)
     model = GPT(copy.deepcopy(MODEL_CONFIG))
 
