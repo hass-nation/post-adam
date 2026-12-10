@@ -34,6 +34,13 @@ from post_adam.logging_utils import get_logger
 
 logger = get_logger("post_adam.run_sweep")
 
+if torch.cuda.is_available():
+    # Set once at import time, not inside train(): the compile probe below
+    # runs torch.compile's first real forward pass before train() is ever
+    # called, so setting this only inside train() left Inductor's first
+    # compilation using the slower default float32 matmul precision.
+    torch.set_float32_matmul_precision("high")
+
 
 def build_adamw(model: GPT, lr: float, train_cfg: TrainConfig) -> torch.optim.Optimizer:
     # Exclude RMSNorm weights (ndim==1, scale params initialized at 1) from
