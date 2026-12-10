@@ -31,8 +31,11 @@ SUMMARY_FILENAMES = {
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--custom-variant", default="v1",
-                         help="Which custom-optimizer ablation variant's summary to compare "
+                         help="Which custom-optimizer (H3) ablation variant's summary to compare "
                               "(matches scripts/run_sweep.py --custom-variant).")
+    parser.add_argument("--h1-variant", default="blend_0.5",
+                         help="Which H1 (spectral-blend) alpha point's summary to compare "
+                              "(matches scripts/run_sweep.py --h1-variant).")
     parser.add_argument("--target-loss", type=float, default=None,
                          help="Fixed val_loss threshold for time-to-target. If omitted, "
                               "defaults to the midpoint between the model's loss at init "
@@ -41,8 +44,15 @@ def main():
                               "arbitrary multiplier of the worst optimizer's result.")
     args = parser.parse_args()
 
+    def run_name_for(name: str, lr: float) -> str:
+        return {"adamw": f"adamw_lr{lr:.0e}",
+                "muon": f"muon_lr{lr:.0e}",
+                "custom": f"custom_{args.custom_variant}_lr{lr:.0e}",
+                "h1": f"h1_{args.h1_variant}_lr{lr:.0e}"}[name]
+
     filenames = dict(SUMMARY_FILENAMES)
     filenames["custom"] = f"custom_{args.custom_variant}_sweep_summary.json"
+    filenames["h1"] = f"h1_{args.h1_variant}_sweep_summary.json"
 
     summaries = {}
     for name, filename in filenames.items():
@@ -66,9 +76,7 @@ def main():
             if name not in summaries:
                 continue
             best_lr = summaries[name]["best_lr"]
-            run_name = {"adamw": f"adamw_lr{best_lr:.0e}",
-                        "muon": f"muon_lr{best_lr:.0e}",
-                        "custom": f"custom_{args.custom_variant}_lr{best_lr:.0e}"}[name]
+            run_name = run_name_for(name, best_lr)
             run_path = os.path.join(RESULTS_DIR, f"{run_name}.json")
             if os.path.exists(run_path):
                 with open(run_path) as f:
@@ -87,11 +95,7 @@ def main():
         best_lr = summary["best_lr"]
         best_point = next(r for r in summary["sweep_results"] if r["lr"] == best_lr)
 
-        run_name = {
-            "adamw": f"adamw_lr{best_lr:.0e}",
-            "muon": f"muon_lr{best_lr:.0e}",
-            "custom": f"custom_{args.custom_variant}_lr{best_lr:.0e}",
-        }[name]
+        run_name = run_name_for(name, best_lr)
         run_path = os.path.join(RESULTS_DIR, f"{run_name}.json")
         ttt_s, ttt_step = (None, None)
         if os.path.exists(run_path) and target_loss is not None:

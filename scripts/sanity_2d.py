@@ -33,7 +33,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 
 from post_adam.optimizers.muon import Muon, muon_set_lr
-from post_adam.optimizers.custom import RowAdaptiveMuon, row_adaptive_muon_set_lr
+from post_adam.optimizers.custom import (
+    RowAdaptiveMuon, row_adaptive_muon_set_lr,
+    SpectralBlendMuon, spectral_blend_muon_set_lr,
+)
 
 
 def rosenbrock_loss(W: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -64,6 +67,12 @@ def run_row_adaptive_muon(W0: torch.Tensor, loss_fn, lr: float, steps: int):
     W = W0.clone().requires_grad_(True)
     opt = RowAdaptiveMuon(muon_params=[W], adamw_params=[], lr=lr)
     return _run_loop(W, opt, loss_fn, lr_setter=lambda o, l: row_adaptive_muon_set_lr(o, l), steps=steps, fixed_lr=lr)
+
+
+def run_spectral_blend_muon(W0: torch.Tensor, loss_fn, lr: float, steps: int):
+    W = W0.clone().requires_grad_(True)
+    opt = SpectralBlendMuon(muon_params=[W], adamw_params=[], lr=lr, alpha=0.5)
+    return _run_loop(W, opt, loss_fn, lr_setter=lambda o, l: spectral_blend_muon_set_lr(o, l), steps=steps, fixed_lr=lr)
 
 
 def _run_loop(W, opt, loss_fn, lr_setter, steps: int, fixed_lr: float = None):
@@ -126,7 +135,8 @@ def run_fn_safe(runner, W0, loss_fn, lr, steps):
 
 def print_landscape_report(name: str, W0: torch.Tensor, loss_fn, lr_grid: dict, steps: int):
     print(f"\n{'=' * 70}\n{name}\n{'=' * 70}")
-    runners = {"AdamW": run_adamw, "Muon": run_muon, "RowAdaptiveMuon (H3)": run_row_adaptive_muon}
+    runners = {"AdamW": run_adamw, "Muon": run_muon, "RowAdaptiveMuon (H3)": run_row_adaptive_muon,
+               "SpectralBlendMuon (H1)": run_spectral_blend_muon}
 
     for opt_name, runner in runners.items():
         results, best = sweep_lr(runner, W0, loss_fn, lr_grid[opt_name], steps)
@@ -145,7 +155,8 @@ def main():
 
     adamw_grid = [1e-3, 3e-3, 1e-2, 3e-2, 1e-1]
     muon_grid = [1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1]
-    lr_grid = {"AdamW": adamw_grid, "Muon": muon_grid, "RowAdaptiveMuon (H3)": muon_grid}
+    lr_grid = {"AdamW": adamw_grid, "Muon": muon_grid, "RowAdaptiveMuon (H3)": muon_grid,
+               "SpectralBlendMuon (H1)": muon_grid}
 
     # --- A: classic scalar 2D Rosenbrock, as a degenerate (1,2) matrix ---
     W0_a = torch.tensor([[-1.5, 2.0]])

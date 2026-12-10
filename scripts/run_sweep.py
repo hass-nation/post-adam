@@ -10,6 +10,7 @@ Usage:
     python scripts/run_sweep.py --optimizer adamw
     python scripts/run_sweep.py --optimizer muon
     python scripts/run_sweep.py --optimizer custom --custom-variant v1
+    python scripts/run_sweep.py --optimizer h1 --h1-variant blend_0.5
 
 VRAM hygiene: each sweep point builds a fresh model/optimizer, trains,
 then explicitly deletes them and empties the CUDA cache before the next
@@ -80,6 +81,12 @@ def build_custom(model: GPT, lr: float, train_cfg: TrainConfig, variant: str):
     return build_optimizer(model, lr, train_cfg, variant=variant)
 
 
+def build_h1(model: GPT, lr: float, train_cfg: TrainConfig, variant: str):
+    from post_adam.optimizers.custom import build_h1_optimizer
+
+    return build_h1_optimizer(model, lr, train_cfg, variant=variant)
+
+
 def _maybe_compile(model: GPT, train_cfg: TrainConfig):
     """Compile the model if requested, but verify it actually works first.
 
@@ -112,7 +119,7 @@ def _maybe_compile(model: GPT, train_cfg: TrainConfig):
 
 
 def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_variant: str = None,
-              seed: int = None):
+              h1_variant: str = None, seed: int = None):
     train_cfg = copy.deepcopy(train_cfg)
     train_cfg.learning_rate = lr  # drives the cosine schedule train() builds internally
     if seed is not None:
@@ -138,6 +145,11 @@ def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_var
         from post_adam.optimizers.custom import row_adaptive_muon_set_lr
         set_lr_fn = row_adaptive_muon_set_lr
         run_name = f"custom_{custom_variant}_lr{lr:.0e}{seed_suffix}"
+    elif optimizer_name == "h1":
+        optimizer = build_h1(model, lr, train_cfg, h1_variant)
+        from post_adam.optimizers.custom import spectral_blend_muon_set_lr
+        set_lr_fn = spectral_blend_muon_set_lr
+        run_name = f"h1_{h1_variant}_lr{lr:.0e}{seed_suffix}"
     else:
         raise ValueError(f"unknown optimizer {optimizer_name}")
 
@@ -156,8 +168,11 @@ def run_point(optimizer_name: str, lr: float, train_cfg: TrainConfig, custom_var
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--optimizer", choices=["adamw", "muon", "custom"], required=True)
+    parser.add_argument("--optimizer", choices=["adamw", "muon", "custom", "h1"], required=True)
     parser.add_argument("--custom-variant", default="v1")
+    parser.add_argument("--h1-variant", default="blend_0.5",
+                         help="Spectral-blend interpolation point: blend_0.0 (plain normalized-"
+                              "momentum SGD) through blend_1.0 (~= Muon).")
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--eval-iters", type=int, default=None)
@@ -179,9 +194,14 @@ def main():
 
     # Ablation variants that orthogonalize (v1, ortho_only) live on Muon's LR
     # scale, not AdamW's -- using the wrong grid would under-tune them and
-    # violate the project's fair-LR-sweep rule.
+    # violate the project's fair-LR-sweep rule. H1 is always Muon-family
+    # (every blend point includes at least some orthogonalization machinery
+    # and reuses Muon's static_scale convention), so it always uses Muon's
+    # grid regardless of which alpha point is selected.
     orthogonalizing_variants = {"v1", "ortho_only"}
     if args.optimizer == "custom" and args.custom_variant in orthogonalizing_variants:
+        lr_grid = MUON_LR_SWEEP
+    elif args.optimizer == "h1":
         lr_grid = MUON_LR_SWEEP
     else:
         lr_grid = {"adamw": ADAMW_LR_SWEEP, "muon": MUON_LR_SWEEP, "custom": ADAMW_LR_SWEEP}[args.optimizer]
@@ -195,7 +215,7 @@ def main():
             logger.info(f"\n{'=' * 60}\nSweep point: optimizer={args.optimizer} lr={lr:.0e} "
                         f"seed={seed} ({seed_idx + 1}/{args.n_seeds})\n{'=' * 60}")
             result = run_point(args.optimizer, lr, train_cfg, custom_variant=args.custom_variant,
-                                seed=seed if args.n_seeds > 1 else None)
+                                h1_variant=args.h1_variant, seed=seed if args.n_seeds > 1 else None)
             any_nan = any_nan or result["nan_detected"]
             for key in seed_metrics:
                 seed_metrics[key].append(result[key])
@@ -242,6 +262,8 @@ def main():
     os.makedirs(RESULTS_DIR, exist_ok=True)
     if args.optimizer == "custom":
         name = f"custom_{args.custom_variant}_sweep_summary"
+    elif args.optimizer == "h1":
+        name = f"h1_{args.h1_variant}_sweep_summary"
     else:
         name = f"{args.optimizer}_sweep_summary"
     with open(os.path.join(RESULTS_DIR, f"{name}.json"), "w") as f:

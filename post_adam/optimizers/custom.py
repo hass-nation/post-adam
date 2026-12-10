@@ -58,6 +58,43 @@ changing rounding order inside the BF16 Newton-Schulz iteration (BF16
 has only ~3 decimal digits of precision, so fusion-order differences
 are visible there); both paths remain finite and stable, this is
 expected BF16 noise, not a correctness bug.
+
+---
+
+H1 ("Spectral-Blend Muon"), added after H3's real-sweep results: on the
+actual 20M-param model H3 underperformed both AdamW and Muon at its own
+best (stable) LR, and had a narrower stable LR range than Muon before
+collapsing to a dead (zero-gradient, uniform-output) state. Two
+independent dimensional bugs were found and fixed in H3's row-adaptive
+denominator along the way (see RowAdaptiveMuon above) -- both stemmed
+from the same root issue: mixing a dimensionless orthogonalized
+direction with a term carrying the raw gradient's own (unstable, clip-
+sensitive) units.
+
+H1 avoids that failure mode entirely by never dividing by anything
+gradient-scaled. It generalizes Muon's all-or-nothing whitening into a
+continuous interpolation between the orthogonalized direction and the
+raw (Frobenius-normalized) momentum direction, controlled by a single
+dimensionless scalar:
+
+    M_t     = beta * M_{t-1} + (1 - beta) * G_t      # momentum, fp32
+    D_raw   = M_t / (||M_t||_F + eps)                 # unit Frobenius norm
+    D_ortho = NS(M_t)                                  # Muon's full whitening
+    D_t     = (1 - alpha) * D_raw + alpha * D_ortho    # alpha in [0, 1]
+    W      -= lr * static_scale * D_t
+
+Dimensional check: D_raw has unit Frobenius norm by construction, and
+D_ortho has singular values fixed to Muon's ~[0.68, 1.13] interval --
+both are dimensionless (units ||G||^0), so their convex combination
+with a dimensionless weight alpha is also dimensionless. There is no
+term anywhere carrying the raw gradient's own (unstable, clip-sensitive)
+units, so this cannot reproduce either of H3's bugs: alpha=1 recovers
+Muon exactly (known stable up to lr=1e-2 on the real sweep); alpha=0
+recovers plain normalized-momentum SGD, preserving whatever curvature/
+magnitude structure full whitening discards. This directly tests the
+Step 6 bottleneck question -- is discarding all singular-value
+information (Muon's choice) actually losing something useful -- without
+introducing a new instability mechanism to debug.
 """
 import torch
 from torch.optim import Optimizer
@@ -298,4 +335,148 @@ def build_optimizer(model, lr: float, train_cfg, variant: str = "v1"):
         weight_decay=train_cfg.weight_decay,
         adamw_betas=train_cfg.betas,
         **ABLATION_VARIANTS[variant],
+    )
+
+
+def _spectral_blend_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Tensor,
+                                   momentum: float, nesterov: bool, ns_steps: int,
+                                   alpha: float, lr: float, wd: float,
+                                   static_scale: float, raw_eps: float) -> None:
+    """Pure-tensor single-param update for H1 (no Python-level state dict
+    access, no `.item()` / host syncs) -- compile-safe, same convention as
+    RowAdaptiveMuon's update function above.
+    """
+    buf.mul_(momentum).add_(g, alpha=1 - momentum)
+    momentum_update = g.add(buf, alpha=momentum) if nesterov else buf
+
+    if wd != 0.0:
+        p.mul_(1 - lr * wd)
+
+    if alpha >= 1.0:
+        # Pure Muon: skip the blend entirely (also exercised by the
+        # ortho_only-equivalent ablation point, alpha=1.0).
+        direction = zeropower_via_newton_schulz5(momentum_update, steps=ns_steps)
+    elif alpha <= 0.0:
+        # Pure normalized-momentum SGD: skip Newton-Schulz entirely.
+        direction = momentum_update / (momentum_update.norm() + raw_eps)
+    else:
+        d_raw = momentum_update / (momentum_update.norm() + raw_eps)
+        d_ortho = zeropower_via_newton_schulz5(momentum_update, steps=ns_steps)
+        direction = (1 - alpha) * d_raw + alpha * d_ortho
+
+    p.add_(direction, alpha=-lr * static_scale)
+
+
+class SpectralBlendMuon(Optimizer):
+    """H1: interpolates between Muon's full orthogonalization (alpha=1)
+    and Frobenius-normalized momentum SGD (alpha=0). See module docstring
+    for the dimensional argument for why this avoids H3's instabilities.
+    """
+
+    def __init__(self, muon_params, adamw_params, lr=2e-2, momentum=0.95,
+                 nesterov=True, ns_steps=5, alpha=0.5, raw_eps=1e-8,
+                 adamw_lr=3e-4, adamw_betas=(0.9, 0.95), adamw_eps=1e-8,
+                 weight_decay=0.1, compile_update: bool = False):
+        muon_params = list(muon_params)
+        adamw_params = list(adamw_params)
+        for p in muon_params:
+            assert p.ndim == 2, f"SpectralBlendMuon only supports 2D params, got shape {tuple(p.shape)}"
+        assert 0.0 <= alpha <= 1.0, f"alpha must be in [0, 1], got {alpha}"
+
+        defaults = dict(
+            lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps,
+            alpha=alpha, raw_eps=raw_eps,
+            adamw_lr=adamw_lr, adamw_betas=adamw_betas, adamw_eps=adamw_eps,
+            weight_decay=weight_decay,
+        )
+        adamw_decay = [p for p in adamw_params if p.ndim > 1]
+        adamw_no_decay = [p for p in adamw_params if p.ndim == 1]
+        params = [
+            {"params": muon_params, "use_muon": True, "lr_scale": 1.0},
+            {"params": adamw_decay, "use_muon": False, "lr_scale": adamw_lr / lr},
+            {"params": adamw_no_decay, "use_muon": False, "lr_scale": adamw_lr / lr, "weight_decay": 0.0},
+        ]
+        super().__init__(params, defaults)
+
+        self._matrix_update_fn = (
+            torch.compile(_spectral_blend_matrix_update) if compile_update else _spectral_blend_matrix_update
+        )
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            if group["use_muon"]:
+                self._step_spectral_blend(group)
+            else:
+                self._step_adamw(group)
+        return loss
+
+    def _step_spectral_blend(self, group) -> None:
+        momentum = group["momentum"]
+        lr = group["lr"]
+        wd = group["weight_decay"]
+        ns_steps = group["ns_steps"]
+        nesterov = group["nesterov"]
+        alpha = group["alpha"]
+        raw_eps = group["raw_eps"]
+
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            g = p.grad
+            d_out, d_in = p.shape
+            static_scale = muon_static_scale(d_out, d_in)
+            state = self.state[p]
+            if "momentum_buffer" not in state:
+                state["momentum_buffer"] = torch.zeros_like(g, dtype=torch.float32)
+
+            self._matrix_update_fn(
+                p, g, state["momentum_buffer"], momentum, nesterov, ns_steps,
+                alpha, lr, wd, static_scale, raw_eps,
+            )
+
+    # Reuses the exact same internal-AdamW logic as RowAdaptiveMuon, for
+    # the same 1D params (norms, embeddings).
+    _step_adamw = RowAdaptiveMuon._step_adamw
+
+
+def spectral_blend_muon_set_lr(optimizer: SpectralBlendMuon, lr: float) -> None:
+    for group in optimizer.param_groups:
+        if group["use_muon"]:
+            group["lr"] = lr
+        else:
+            group["adamw_lr"] = lr * group["lr_scale"]
+
+
+# H1 ablation: sweep the interpolation knob itself. 1.0 = exactly Muon,
+# 0.0 = plain normalized-momentum SGD (no whitening at all).
+H1_VARIANTS = {
+    "blend_0.0": dict(alpha=0.0),
+    "blend_0.25": dict(alpha=0.25),
+    "blend_0.5": dict(alpha=0.5),
+    "blend_0.75": dict(alpha=0.75),
+    "blend_1.0": dict(alpha=1.0),   # ~= Muon
+}
+
+
+def build_h1_optimizer(model, lr: float, train_cfg, variant: str = "blend_0.5"):
+    """Factory used by scripts/run_sweep.py for --optimizer h1."""
+    if variant not in H1_VARIANTS:
+        raise ValueError(f"unknown h1 variant {variant}, expected one of {list(H1_VARIANTS)}")
+
+    matrix_params, other_params = model.named_parameters_2d_1d()
+    from configs.gpt_20m import MUON_ADAMW_LR
+    return SpectralBlendMuon(
+        muon_params=[p for _, p in matrix_params],
+        adamw_params=[p for _, p in other_params],
+        lr=lr,
+        adamw_lr=MUON_ADAMW_LR,
+        weight_decay=train_cfg.weight_decay,
+        adamw_betas=train_cfg.betas,
+        **H1_VARIANTS[variant],
     )
