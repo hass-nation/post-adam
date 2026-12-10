@@ -16,7 +16,8 @@ Update rule, per 2D matrix param W (d_out x d_in):
                                                               # orthogonalization
     v_i,t = beta2 * v_i,t-1 + (1 - beta2) * mean(G_t[i,:]**2)   # per-row EMA,
                                                                    # i = output row
-    W[i,:] -= lr * O_t[i,:] / (sqrt(v_i,t / bias_c2) + eps)
+    denom_i = max(sqrt(v_i,t / bias_c2), eps_rel * RMS(G_t)) + eps
+    W[i,:] -= lr * O_t[i,:] / denom_i
 
 Dimensional check: v_i has units of ||G||^2, so 1/sqrt(v_i) has units
 1/||G||. O_t is already unit-scale (orthogonalized, singular values in
@@ -24,6 +25,17 @@ Muon's fixed ~[0.68, 1.13] interval, i.e. units ||G||^0). The product is
 therefore self-normalizing against this row's own gradient scale, exactly
 analogous to how Adam normalizes a raw gradient -- but applied to an
 already-whitened direction instead.
+
+denom_i is floored at `eps_rel * RMS(G_t)` (eps_rel=0.1 by default), not
+just the bare additive `eps`: a per-row *mean* variance can legitimately
+decay near zero for naturally low-activity rows (unlike Adam's
+per-element variance, which rarely does at that granularity), and
+dividing by a near-zero v_i blows that single row's update up by orders
+of magnitude. This was observed empirically on the real 20M-param model:
+NaN-free but loss-destroying divergence at the higher end of H3's LR
+sweep. Flooring relative to the matrix's own current gradient RMS keeps
+the adaptive benefit for well-behaved rows while bounding the worst case
+to roughly the same order as a non-adaptive (Muon-style) step.
 
 1D params (norms, embeddings) use the same internal plain-AdamW path as
 Muon.
@@ -49,7 +61,8 @@ def _row_adaptive_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Ten
                                  momentum: float, nesterov: bool, ns_steps: int,
                                  beta2: float, row_eps: float, lr: float, wd: float,
                                  use_orthogonalization: bool, use_row_adaptive: bool,
-                                 static_scale: float, row_var_from_momentum: bool = False) -> None:
+                                 static_scale: float, row_var_from_momentum: bool = False,
+                                 row_eps_rel: float = 0.1) -> None:
     """Pure-tensor single-param update (no Python-level state dict access,
     no `.item()` / host syncs) so this can be torch.compile'd per shape.
 
@@ -82,7 +95,22 @@ def _row_adaptive_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Ten
         row_var_source = momentum_update if row_var_from_momentum else g
         row_sq = row_var_source.float().pow(2).mean(dim=1)
         row_var.mul_(beta2).add_(row_sq, alpha=1 - beta2)
-        denom = (row_var / bias_c2).sqrt().add_(row_eps)
+        row_std = (row_var / bias_c2).sqrt()
+        # Floor the per-row denominator at a fraction of this step's
+        # matrix-wide gradient RMS, not a bare constant. row_eps=1e-6 was
+        # sized for Adam's per-*element* variance, which rarely hits
+        # literal zero at that granularity -- but a per-row *mean* variance
+        # legitimately decays near zero for naturally low-activity rows,
+        # and dividing by it there blows that row's update up by orders of
+        # magnitude (NaN-free but loss-destroying, since weights get
+        # corrupted hard enough to erase learning without ever hitting
+        # inf/nan). Flooring relative to the matrix's own current gradient
+        # scale keeps the adaptive benefit for well-behaved rows while
+        # bounding the worst case to roughly the same order as a
+        # non-adaptive step. Units check: matrix_rms has units ||G||, same
+        # as row_std, so the clamp is dimensionally consistent.
+        matrix_rms = g.float().pow(2).mean().sqrt()
+        denom = row_std.clamp(min=row_eps_rel * matrix_rms).add_(row_eps)
         p.addcdiv_(direction, denom.unsqueeze(1).expand_as(direction), value=-lr)
     else:
         p.add_(direction, alpha=-lr * static_scale)
@@ -91,6 +119,7 @@ def _row_adaptive_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Ten
 class RowAdaptiveMuon(Optimizer):
     def __init__(self, muon_params, adamw_params, lr=2e-2, momentum=0.95,
                  nesterov=True, ns_steps=5, row_beta2=0.95, row_eps=1e-6,
+                 row_eps_rel=0.1,
                  adamw_lr=3e-4, adamw_betas=(0.9, 0.95), adamw_eps=1e-8,
                  weight_decay=0.1, compile_update: bool = False,
                  use_orthogonalization: bool = True, use_row_adaptive: bool = True,
@@ -102,7 +131,7 @@ class RowAdaptiveMuon(Optimizer):
 
         defaults = dict(
             lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps,
-            row_beta2=row_beta2, row_eps=row_eps,
+            row_beta2=row_beta2, row_eps=row_eps, row_eps_rel=row_eps_rel,
             adamw_lr=adamw_lr, adamw_betas=adamw_betas, adamw_eps=adamw_eps,
             weight_decay=weight_decay,
             use_orthogonalization=use_orthogonalization, use_row_adaptive=use_row_adaptive,
@@ -144,6 +173,7 @@ class RowAdaptiveMuon(Optimizer):
         wd = group["weight_decay"]
         beta2 = group["row_beta2"]
         row_eps = group["row_eps"]
+        row_eps_rel = group["row_eps_rel"]
         ns_steps = group["ns_steps"]
         nesterov = group["nesterov"]
         use_ortho = group["use_orthogonalization"]
@@ -173,6 +203,7 @@ class RowAdaptiveMuon(Optimizer):
                 p, g, state["momentum_buffer"], state["row_var"], bias_c2,
                 momentum, nesterov, ns_steps, beta2, row_eps, lr, wd,
                 use_ortho, use_row_adaptive, static_scale, row_var_from_momentum,
+                row_eps_rel,
             )
 
     def _step_adamw(self, group) -> None:
