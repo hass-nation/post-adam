@@ -54,6 +54,14 @@ class TrainConfig:
     dtype: str = "bfloat16"
     compile_model: bool = True
 
+    # Weight EMA (Polyak averaging): tracked as a free diagnostic metric
+    # ("ema_val_loss" alongside "val_loss" in history), not used to pick
+    # the sweep's reported best_val_loss. Costs one extra eval_iters-sized
+    # eval pass at each eval_interval -- negligible next to eval_interval
+    # training steps. See post_adam/train.py's _evaluate_with_ema.
+    track_ema: bool = True
+    ema_decay: float = 0.999
+
 
 # LR sweep points (Step 4 / Step 9): shared default, each script can override.
 ADAMW_LR_SWEEP = [1e-4, 3e-4, 1e-3, 3e-3]

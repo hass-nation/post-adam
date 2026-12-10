@@ -67,6 +67,29 @@ def set_lr(optimizer, lr: float) -> None:
         group["lr"] = lr * group.get("lr_scale", 1.0)
 
 
+@torch.no_grad()
+def _evaluate_with_ema(model, ema_params, val_data, train_cfg, device, amp_dtype):
+    """Evaluates val_loss using a weight EMA (Polyak average) instead of
+    the live weights, without disturbing live training state: swaps the
+    EMA values in, runs the normal eval, then swaps the live values back.
+
+    Rationale: every real GPU sweep run so far (AdamW, Muon, H1) showed
+    val_loss improving then degrading late in training even as LR decays
+    -- classic small-corpus overfitting. EMA evaluation is a well-
+    established, near-free (one extra eval_iters-sized forward pass,
+    no extra backward/optimizer step) way to test whether that late-
+    training degradation is recoverable, for any optimizer, without
+    inventing or sweeping a new one.
+    """
+    live_params = [p.detach().clone() for p in model.parameters()]
+    for p, ema_p in zip(model.parameters(), ema_params):
+        p.copy_(ema_p)
+    ema_val_loss = evaluate(model, val_data, train_cfg, device, amp_dtype)
+    for p, live_p in zip(model.parameters(), live_params):
+        p.copy_(live_p)
+    return ema_val_loss
+
+
 def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
           set_lr_fn=None, extra_log: dict = None):
     """Runs one full training run and writes results/<run_name>.json + .csv.
@@ -87,6 +110,11 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
         torch.cuda.reset_peak_memory_stats()
 
     model.to(device)
+
+    # Initialized to the model's starting weights (not zero), so the EMA
+    # needs no separate bias correction -- it's exact at step 0 and
+    # smoothly tracks the live weights from there.
+    ema_params = [p.detach().clone() for p in model.parameters()] if train_cfg.track_ema else None
 
     train_data, val_data = get_train_val_data(vocab_size=vocab_size)
 
@@ -116,6 +144,10 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
                 torch.cuda.synchronize()
             wall_clock = time.perf_counter() - t_start
             val_loss = evaluate(model, val_data, train_cfg, device, amp_dtype)
+            ema_val_loss = (
+                _evaluate_with_ema(model, ema_params, val_data, train_cfg, device, amp_dtype)
+                if ema_params is not None else float("nan")
+            )
             peak_vram_mb = (
                 torch.cuda.max_memory_allocated() / (1024 ** 2) if device == "cuda" else 0.0
             )
@@ -133,6 +165,7 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
                 "n_tokens": step * n_tokens_per_step,
                 "lr": lr,
                 "val_loss": val_loss,
+                "ema_val_loss": ema_val_loss,
                 "wall_clock_s": wall_clock,
                 "peak_vram_mb": peak_vram_mb,
                 "grad_norm": avg_grad_norm,
@@ -140,8 +173,9 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
             }
             history.append(record)
             if step % train_cfg.log_interval == 0 or step % train_cfg.eval_interval == 0:
-                logger.info(f"[{run_name}] step {step:5d} | lr {lr:.2e} | val_loss {val_loss:.4f} "
-                            f"| wall_clock {wall_clock:.1f}s | peak_vram {peak_vram_mb:.0f}MB "
+                ema_suffix = f" | ema_val_loss {ema_val_loss:.4f}" if ema_params is not None else ""
+                logger.info(f"[{run_name}] step {step:5d} | lr {lr:.2e} | val_loss {val_loss:.4f}"
+                            f"{ema_suffix} | wall_clock {wall_clock:.1f}s | peak_vram {peak_vram_mb:.0f}MB "
                             f"| grad_norm {avg_grad_norm:.3e} | update_rms {avg_update_rms:.3e}")
             if not math.isfinite(val_loss) or had_nonfinite:
                 nan_detected = True
@@ -171,6 +205,10 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
             update_numel += p.numel()
         update_rms = (update_sq_sum / update_numel).sqrt()
 
+        if ema_params is not None:
+            for p, ema_p in zip(model.parameters(), ema_params):
+                ema_p.mul_(train_cfg.ema_decay).add_(p.detach(), alpha=1 - train_cfg.ema_decay)
+
         optimizer.zero_grad(set_to_none=True)
 
         grad_norm_accum += grad_norm.detach()
@@ -186,11 +224,15 @@ def train(model, optimizer, train_cfg, run_name: str, vocab_size: int,
     )
 
     best_val_loss = min((r["val_loss"] for r in history), default=float("nan"))
+    ema_losses = [r["ema_val_loss"] for r in history if math.isfinite(r["ema_val_loss"])]
+    best_ema_val_loss = min(ema_losses) if ema_losses else float("nan")
     result = {
         "run_name": run_name,
         "nan_detected": nan_detected,
         "best_val_loss": best_val_loss,
         "final_val_loss": history[-1]["val_loss"] if history else float("nan"),
+        "best_ema_val_loss": best_ema_val_loss,
+        "final_ema_val_loss": history[-1]["ema_val_loss"] if history else float("nan"),
         "total_wall_clock_s": total_wall_clock,
         "peak_vram_mb": peak_vram_mb,
         "train_cfg": {k: v for k, v in vars(train_cfg).items()},

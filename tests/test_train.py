@@ -59,3 +59,47 @@ def test_sweep_point_sets_train_cfg_learning_rate():
 
     result = run_point("adamw", lr=original_lr * 1000, train_cfg=cfg)
     assert result["train_cfg"]["learning_rate"] == original_lr * 1000
+
+
+def test_ema_val_loss_is_tracked_as_free_diagnostic():
+    """EMA eval is additive telemetry, not a change to best_val_loss
+    selection: it should appear in history/result without altering
+    best_val_loss's own meaning."""
+    import sys
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from scripts.run_sweep import run_point
+    from configs.gpt_20m import TrainConfig
+
+    cfg = TrainConfig()
+    cfg.max_steps = 2
+    cfg.batch_size = 2
+    cfg.eval_iters = 1
+    cfg.eval_interval = 1
+    cfg.block_size = 16
+    assert cfg.track_ema is True
+
+    result = run_point("adamw", lr=cfg.learning_rate, train_cfg=cfg)
+    assert "ema_val_loss" in result["history"][0]
+    assert math.isfinite(result["history"][0]["ema_val_loss"])
+    assert math.isfinite(result["best_ema_val_loss"])
+
+
+def test_ema_disabled_reports_nan_not_error():
+    import sys
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from scripts.run_sweep import run_point
+    from configs.gpt_20m import TrainConfig
+
+    cfg = TrainConfig()
+    cfg.max_steps = 2
+    cfg.batch_size = 2
+    cfg.eval_iters = 1
+    cfg.eval_interval = 1
+    cfg.block_size = 16
+    cfg.track_ema = False
+
+    result = run_point("adamw", lr=cfg.learning_rate, train_cfg=cfg)
+    assert not math.isfinite(result["history"][0]["ema_val_loss"])
+    assert not math.isfinite(result["best_ema_val_loss"])
