@@ -16,26 +16,35 @@ Update rule, per 2D matrix param W (d_out x d_in):
                                                               # orthogonalization
     v_i,t = beta2 * v_i,t-1 + (1 - beta2) * mean(G_t[i,:]**2)   # per-row EMA,
                                                                    # i = output row
-    denom_i = max(sqrt(v_i,t / bias_c2), eps_rel * RMS(G_t)) + eps
-    W[i,:] -= lr * O_t[i,:] / denom_i
+    r_i = clamp(sqrt(v_i,t / bias_c2) / RMS(G_t), min=eps_rel)  # dimensionless
+                                                                   # row/matrix ratio
+    W[i,:] -= lr * static_scale * O_t[i,:] / r_i
 
-Dimensional check: v_i has units of ||G||^2, so 1/sqrt(v_i) has units
-1/||G||. O_t is already unit-scale (orthogonalized, singular values in
-Muon's fixed ~[0.68, 1.13] interval, i.e. units ||G||^0). The product is
-therefore self-normalizing against this row's own gradient scale, exactly
-analogous to how Adam normalizes a raw gradient -- but applied to an
-already-whitened direction instead.
+Dimensional check -- and a real bug this caught: v_i has units ||G||^2
+and O_t is unit-scale (orthogonalized, singular values fixed to
+Muon's ~[0.68, 1.13] interval, i.e. units ||G||^0). An earlier version
+divided O_t directly by sqrt(v_i) (units 1/||G||), which is NOT
+dimensionless -- the result's absolute scale tracked however large or
+small the ambient raw-gradient magnitude happened to be at that step.
+That's fine in isolation, but global gradient-norm clipping
+(torch.nn.utils.clip_grad_norm_, applied before optimizer.step()) can
+swing that ambient magnitude by orders of magnitude step to step, and a
+floor computed from that *same* swinging scale shrinks right along with
+it -- giving no real protection exactly when the model is already in
+trouble. Empirically: on a real 20M-param GPT sweep, val_loss and
+grad_norm both climbed for >1000 steps straight despite LR decaying on
+schedule, well past where the model had been improving.
 
-denom_i is floored at `eps_rel * RMS(G_t)` (eps_rel=0.1 by default), not
-just the bare additive `eps`: a per-row *mean* variance can legitimately
-decay near zero for naturally low-activity rows (unlike Adam's
-per-element variance, which rarely does at that granularity), and
-dividing by a near-zero v_i blows that single row's update up by orders
-of magnitude. This was observed empirically on the real 20M-param model:
-NaN-free but loss-destroying divergence at the higher end of H3's LR
-sweep. Flooring relative to the matrix's own current gradient RMS keeps
-the adaptive benefit for well-behaved rows while bounding the worst case
-to roughly the same order as a non-adaptive (Muon-style) step.
+The fix: normalize by the row/matrix RMS *ratio* instead of an absolute
+denominator. A global clip scalar multiplies row_rms and matrix_rms
+identically, so it cancels exactly out of the ratio -- the result is a
+dimensionless number reflecting only this row's *relative* activity
+compared to its own matrix's average, immune to the ambient gradient
+scale. It then multiplies Muon's own static, already-stable step
+(lr * static_scale) rather than standing in as a free-standing divisor,
+so H3 can only ever rescale Muon's reference step up or down by a
+bounded factor (clamped at 1/eps_rel, eps_rel=0.1 by default -> at most
+10x), never decouple from it entirely.
 
 1D params (norms, embeddings) use the same internal plain-AdamW path as
 Muon.
@@ -95,23 +104,36 @@ def _row_adaptive_matrix_update(p: torch.Tensor, g: torch.Tensor, buf: torch.Ten
         row_var_source = momentum_update if row_var_from_momentum else g
         row_sq = row_var_source.float().pow(2).mean(dim=1)
         row_var.mul_(beta2).add_(row_sq, alpha=1 - beta2)
-        row_std = (row_var / bias_c2).sqrt()
-        # Floor the per-row denominator at a fraction of this step's
-        # matrix-wide gradient RMS, not a bare constant. row_eps=1e-6 was
-        # sized for Adam's per-*element* variance, which rarely hits
-        # literal zero at that granularity -- but a per-row *mean* variance
-        # legitimately decays near zero for naturally low-activity rows,
-        # and dividing by it there blows that row's update up by orders of
-        # magnitude (NaN-free but loss-destroying, since weights get
-        # corrupted hard enough to erase learning without ever hitting
-        # inf/nan). Flooring relative to the matrix's own current gradient
-        # scale keeps the adaptive benefit for well-behaved rows while
-        # bounding the worst case to roughly the same order as a
-        # non-adaptive step. Units check: matrix_rms has units ||G||, same
-        # as row_std, so the clamp is dimensionally consistent.
-        matrix_rms = g.float().pow(2).mean().sqrt()
-        denom = row_std.clamp(min=row_eps_rel * matrix_rms).add_(row_eps)
-        p.addcdiv_(direction, denom.unsqueeze(1).expand_as(direction), value=-lr)
+        row_rms = (row_var / bias_c2).sqrt()
+        # Scale *relative to this step's own matrix-wide gradient RMS*,
+        # not an absolute denominator. The earlier version used
+        # denom = row_rms.clamp(min=row_eps_rel * matrix_rms) + row_eps and
+        # divided `direction` by it directly -- that is dimensionally
+        # inconsistent: `direction` is already unit-scale (Newton-Schulz
+        # fixes its singular values to ~[0.68, 1.13] regardless of the
+        # input's magnitude), but row_rms carries the raw gradient's own
+        # units. Global gradient-norm clipping (torch.nn.utils.
+        # clip_grad_norm_, applied before optimizer.step()) can swing that
+        # raw-gradient scale by orders of magnitude step to step -- and
+        # because the old floor was computed from that *same* swinging
+        # scale, it shrank right along with row_rms during a clip event,
+        # so the clamp gave no real protection exactly when the model was
+        # already in trouble (confirmed on a real sweep: val_loss and
+        # grad_norm both climbed for >1000 steps despite LR decaying).
+        #
+        # Instead, use the row/matrix RMS *ratio* (dimensionless -- a
+        # global clip scalar multiplies numerator and denominator
+        # identically and cancels out), clamped to a minimum of
+        # `row_eps_rel` so no row's relative weight collapses below 1/10th
+        # of the matrix average, then apply it as a multiplicative
+        # modulation of Muon's own static, already-stable step size
+        # (lr * static_scale) rather than as a free-standing divisor.
+        # Units check: row_rms / matrix_rms is a pure ratio (||G||/||G||),
+        # so the result composes cleanly with the dimensionless
+        # static_scale exactly as Muon itself uses it.
+        matrix_rms = g.float().pow(2).mean().sqrt().add_(row_eps)
+        rel_scale = (row_rms / matrix_rms).clamp(min=row_eps_rel)
+        p.addcdiv_(direction, rel_scale.unsqueeze(1).expand_as(direction), value=-lr * static_scale)
     else:
         p.add_(direction, alpha=-lr * static_scale)
 
